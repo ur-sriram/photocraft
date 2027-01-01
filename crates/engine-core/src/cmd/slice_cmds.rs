@@ -32,9 +32,26 @@ fn has_doc(s: &Session) -> std::result::Result<(), String> {
     s.active().map(|_| ()).ok_or_else(|| "no document open".into())
 }
 
+impl Session {
+    /// Whether View › Lock Slices is on for the active document.
+    pub fn slices_locked(&self) -> bool {
+        self.active().is_some_and(|d| self.slices_locked_in(d.doc.id))
+    }
+
+    /// Whether View › Lock Slices is on for `document`.
+    pub fn slices_locked_in(&self, document: photocraft_doc::DocId) -> bool {
+        self.file_menu.slices_locked.contains(&document)
+    }
+
+    /// The documents with View › Lock Slices on.
+    pub fn documents_with_locked_slices(&self) -> &craft_tracked::Tracked<Vec<photocraft_doc::DocId>> {
+        &self.file_menu.slices_locked
+    }
+}
+
 fn unlocked(s: &Session) -> std::result::Result<(), String> {
     has_doc(s)?;
-    if s.file_menu.slices_locked { Err("slices are locked (View › Lock Slices)".into()) } else { Ok(()) }
+    if s.slices_locked() { Err("slices are locked (View › Lock Slices)".into()) } else { Ok(()) }
 }
 
 fn has_slices(s: &Session) -> std::result::Result<(), String> {
@@ -372,8 +389,63 @@ fn from_guides(s: &mut Session) -> Result<Value> {
     Ok(json!({"slices": n}))
 }
 
+/// `slice.set` with `"slices"` and `"offset"` (and `"coalesce"`, no other key): every named user slice moves by the
+/// same whole pixels in one history step, "Drag Slices" (#26902; one slice: "Drag Slice"). Nothing moves unless every
+/// slice can: each one exists, is a user slice, keeps representable corners and stays on the canvas.
+fn move_slices(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "slice.set";
+    let usage = "give \"slices\":[id…] with \"offset\":[dx,dy] and nothing else but \"coalesce\"";
+    // The history-coalescing key is no slice option. "target" is one (the link target) and the move has none.
+    let own = |k: &str| matches!(k, "slices" | "offset" | "coalesce");
+    if p.as_object().is_some_and(|fields| fields.keys().any(|k| !own(k))) {
+        return Err(bad(cmd, usage));
+    }
+    let listed = p.get("slices").and_then(Value::as_array).ok_or_else(|| bad(cmd, usage))?;
+    let mut ids: Vec<u32> = Vec::new();
+    for v in listed {
+        let id = crate::commands::u32_id(cmd, "slices", v)?;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    let whole = |v: &Value| v.as_f64().map(f64::round).filter(|d| d.abs() <= f64::from(i32::MAX)).map(|d| d as i32);
+    let offset = p.get("offset").and_then(Value::as_array).filter(|a| a.len() == 2).and_then(|a| Some((whole(&a[0])?, whole(&a[1])?)));
+    let (dx, dy) = offset.ok_or_else(|| bad(cmd, "\"offset\" is [dx,dy] in whole pixels"))?;
+    let d = s.active().ok_or(EngineError::NoDocument)?;
+    if ids.is_empty() {
+        return Err(bad(cmd, usage));
+    }
+    let canvas = d.doc.bounds();
+    let mut moved = Vec::with_capacity(ids.len());
+    for &id in &ids {
+        let sl = d.doc.slices.get(id).ok_or_else(|| bad(cmd, format!("no slice with id {id}")))?;
+        if sl.origin != SliceOrigin::User {
+            return Err(bad(cmd, format!("slice with id {id} is not a user slice")));
+        }
+        let r = sl.rect;
+        let to = (|| Some(Rect::new(r.x0.checked_add(dx)?, r.y0.checked_add(dy)?, r.x1.checked_add(dx)?, r.y1.checked_add(dy)?)))()
+            .ok_or_else(|| bad(cmd, format!("slice with id {id} cannot move that far")))?;
+        if to.intersect(&canvas).is_empty() {
+            return Err(bad(cmd, format!("slice with id {id} would be off the canvas")));
+        }
+        moved.push((id, to));
+    }
+    if (dx, dy) != (0, 0) {
+        s.edit(if moved.len() > 1 { "Drag Slices" } else { "Drag Slice" }, |doc, _| {
+            for &(id, to) in &moved {
+                doc.slices.get_mut(id).ok_or_else(|| bad(cmd, "slice vanished"))?.rect = to;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(json!({"slices": ids, "moved": if (dx, dy) == (0, 0) { 0 } else { ids.len() }}))
+}
+
 fn set_slice(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "slice.set";
+    if p.get("slices").is_some() || p.get("offset").is_some() {
+        return move_slices(s, p);
+    }
     let geometry = ["rect", "x", "y", "width", "height"];
     let rect = rect_param(p);
     if rect.is_none() && geometry.iter().any(|key| p.get(key).is_some()) {
@@ -487,7 +559,7 @@ pub(crate) fn arrange_enabled(s: &Session, id: &str, p: &Value) -> Option<std::r
 /// Whether a valid Arrange Slice call changes nothing (the slice is already at that end): dispatch keeps a floating
 /// selection floating for it, as the call neither edits the document nor adds a History step.
 pub(crate) fn arrange_does_nothing(s: &Session, id: &str, p: &Value) -> bool {
-    id == "slice.arrange" && !s.file_menu.slices_locked && arrangement(s, p).is_ok_and(|a| a.moves.is_none())
+    id == "slice.arrange" && !s.slices_locked() && arrangement(s, p).is_ok_and(|a| a.moves.is_none())
 }
 
 fn promote(s: &mut Session, p: &Value) -> Result<Value> {
@@ -742,7 +814,7 @@ fn list(s: &mut Session) -> Result<Value> {
         all.extend(stored_json(&d.doc, sl.id, &resolved));
     }
     let warnings: Vec<String> = slices::overflow_warning(&d.doc).into_iter().collect();
-    Ok(json!({"slices": all, "locked": s.file_menu.slices_locked, "warnings": warnings}))
+    Ok(json!({"slices": all, "locked": s.slices_locked(), "warnings": warnings}))
 }
 
 fn layer_based(s: &mut Session, p: &Value) -> Result<Value> {
@@ -795,8 +867,14 @@ fn layer_based(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn lock(s: &mut Session, p: &Value) -> Result<Value> {
-    let on = p.get("on").and_then(Value::as_bool).unwrap_or(!s.file_menu.slices_locked);
-    s.file_menu.slices_locked = on;
+    let id = s.active().ok_or(EngineError::NoDocument)?.doc.id;
+    let was = s.slices_locked();
+    let on = p.get("on").and_then(Value::as_bool).unwrap_or(!was);
+    if on && !was {
+        s.file_menu.slices_locked.push(id);
+    } else if was && !on {
+        s.file_menu.slices_locked.retain(|locked| *locked != id);
+    }
     Ok(json!({"locked": on}))
 }
 
@@ -846,8 +924,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Slice Options…",
             &[],
             slice_options_schema!(
-                r##""slice":id? or "number":n? (positive resolved slice number),"##,
-                "(give a slice ID or number; an auto slice is promoted, and changing geometry promotes a layer slice) → the slice"
+                r##""slice":id? or "number":n? (positive resolved slice number),"slices":[id…]?,"offset":[dx,dy]?,"##,
+                "(give a slice ID or number; an auto slice is promoted, and changing geometry promotes a layer slice) → the slice; or only \"slices\" with \"offset\": those user slices all move by the offset in whole pixels as one history step, or none does → {slices, moved}"
             ),
             unlocked,
             set_slice
@@ -947,3 +1025,7 @@ mod arrange_tests;
 #[cfg(test)]
 #[path = "slice_cmds/flatten_keeps_slices_tests.rs"]
 mod flatten_keeps_slices_tests;
+
+#[cfg(test)]
+#[path = "slice_cmds/lock_per_document_tests.rs"]
+mod lock_per_document_tests;

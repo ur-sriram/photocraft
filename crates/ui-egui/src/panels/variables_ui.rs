@@ -7,33 +7,46 @@
 //! The dialog's state is [`VariablesState`], serialised in the shape of the engine command params,
 //! so [`VariablesState::params`] passes it straight through.
 
-use craft::behavior::{DisplayOrder, IconId, ItemSource, SelectionChange};
+use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, IconId, ItemSource, Selection, SelectionChange};
+use craft::keymap::{Chord, Platform};
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, CollectionEvent, Entry, Politeness, Props as _, Show as _, ShowCollection as _, ShowContainer as _, announce};
-use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
+use craft::ui::contract::{
+    Bind, CollectionEvent, ColumnEvent, ColumnSort, ColumnSpec, Entry, Politeness, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _,
+    announce,
+};
+use craft::ui::dialog::{ButtonPlace, DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::display::Text;
 use craft::ui::layout_components::Row;
+use craft::ui::list::ListRow;
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::form_dialogs::FormDialog;
 use craft::ui::pickers::Select;
+use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::env::{Label, with_env};
-use craft::ui::sections::GroupBox;
-use craft::ui::tabs::{Tab, TabKind, TabStrip};
+use craft::ui::runtime::overlay;
+use craft::ui::sections::{DialogRole, FooterButton, GroupBox};
+use craft::ui::table::{Table, sort_rows};
 use craft::ui::text::TextField;
 use egui::{Rect, Stroke, StrokeKind, Vec2, vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use crate::PhotocraftApp;
 
 #[cfg(test)]
 mod default_name_tests;
 #[cfg(test)]
+mod value_table_tests;
+#[cfg(test)]
 #[path = "variables_description_tests.rs"]
 mod variables_description_tests;
+#[cfg(test)]
+#[path = "variables_page_switch_tests.rs"]
+mod variables_page_switch_tests;
 
 /// The page of the dialog that shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +123,26 @@ pub struct DataSetRow {
     /// One value per variable, in the order the user first showed them.
     #[serde(default)]
     pub values: Vec<SetValue>,
+}
+
+impl DataSetRow {
+    fn fill_values(&mut self, defs: &[VarDef]) {
+        let missing: Vec<_> = {
+            let mut present: HashSet<_> = self.values.iter().map(|value| value.variable.as_str()).collect();
+            defs.iter()
+                .filter(|&def| present.insert(def.name.as_str()))
+                .map(|def| {
+                    let (kind, value) = match def.ty.as_str() {
+                        "visibility" => ("visibility", Cell::Flag(true)),
+                        "pixelReplacement" => ("pixels", Cell::Text(String::new())),
+                        _ => ("text", Cell::Text(String::new())),
+                    };
+                    SetValue { variable: def.name.clone(), kind: kind.into(), value }
+                })
+                .collect()
+        };
+        self.values.extend(missing);
+    }
 }
 
 /// What the dialog edits. Its JSON is what `ui.inspect` lists and `ui.dialog.set` takes.
@@ -205,23 +238,6 @@ impl VariablesState {
     fn clamp(&mut self) {
         self.cur = self.cur.min(self.data_sets.len().saturating_sub(1));
     }
-
-    /// Gives every data set one value per variable.
-    fn fill_values(&mut self) {
-        for set in &mut self.data_sets {
-            for def in &self.defs {
-                if set.values.iter().any(|v| v.variable == def.name) {
-                    continue;
-                }
-                let (kind, value) = match def.ty.as_str() {
-                    "visibility" => ("visibility", Cell::Flag(true)),
-                    "pixelReplacement" => ("pixels", Cell::Text(String::new())),
-                    _ => ("text", Cell::Text(String::new())),
-                };
-                set.values.push(SetValue { variable: def.name.clone(), kind: kind.into(), value });
-            }
-        }
-    }
 }
 
 /// What the dialog answers with at OK.
@@ -234,17 +250,22 @@ pub struct VariablesAnswer {
 /// The Variables dialog, hosted on the framework's dialog host.
 pub struct VariablesDialog {
     state: VariablesState,
+    table: ValueTable,
     /// Layers available to bind, top to bottom: (id, display name, is-text).
     layers: Vec<(u64, String, bool)>,
     /// The row an Apply click asked for; [`take`] runs it once.
     apply: Option<usize>,
     /// The values the dialog opened with, which Alt+Reset restores; handed to the form on its first pass.
     opening: Option<VariablesState>,
+    /// The page the open page list proposes and has not picked yet. It is shown, and is not the state's page.
+    proposed: Option<Page>,
+    /// Start a new picker when an explicit page change replaces its proposal.
+    page_picker_revision: u64,
 }
 
 impl VariablesDialog {
     fn new(state: VariablesState, layers: Vec<(u64, String, bool)>) -> Self {
-        VariablesDialog { opening: Some(state.clone()), state, layers, apply: None }
+        VariablesDialog { opening: Some(state.clone()), state, layers, apply: None, table: ValueTable::default(), proposed: None, page_picker_revision: 0 }
     }
 }
 
@@ -259,25 +280,64 @@ fn entries(options: &[(&str, &str)]) -> Vec<Entry<String>> {
     options.iter().map(|(key, name)| Entry::new((*key).to_string(), label(crate::i18n::t(name)))).collect()
 }
 
-/// The two pages as the tab strip's item source, keyed by position.
-struct Pages;
+/// The pages in the order the page list shows them, each with the keys that show it while the dialog is on top.
+const PAGES: [(Page, &str); 2] = [(Page::Define, "Cmd+1"), (Page::DataSets, "Cmd+2")];
 
-impl DisplayOrder<usize> for Pages {
-    fn len(&self) -> usize {
-        2
-    }
-    fn key(&self, at: usize) -> usize {
-        at
-    }
-    fn index_of(&self, key: &usize) -> Option<usize> {
-        (*key < 2).then_some(*key)
-    }
-    fn text(&self, at: usize) -> Option<Cow<'_, str>> {
-        Some(Cow::Borrowed(if at == 0 { tl!("Define") } else { tl!("Data Sets") }))
+fn page_label(page: Page) -> &'static str {
+    match page {
+        Page::Define => tl!("Define"),
+        Page::DataSets => tl!("Data Sets"),
     }
 }
 
-impl ItemSource<usize> for Pages {}
+/// The page list's entries. Each shows its keys, and names them for a screen reader where the shown form is glyphs;
+/// [`take_page_keys`] is what answers them.
+fn page_entries() -> Vec<Entry<Page>> {
+    let entry = |(page, keys): &(Page, &str)| {
+        let entry = Entry::new(*page, label(page_label(*page))).shortcut(crate::shortcuts::pretty(keys));
+        match Chord::parse(keys) {
+            Ok(chord) => entry.spoken_shortcut(chord.spoken(Platform::current())),
+            Err(_) => entry,
+        }
+    };
+    PAGES.iter().map(entry).collect()
+}
+
+/// The page after `page` in [`PAGES`], or before it with `back`, going round at the ends.
+fn step_page(page: Page, back: bool) -> Page {
+    let at = PAGES.iter().position(|(listed, _)| *listed == page).unwrap_or(0);
+    let step = if back { PAGES.len() - 1 } else { 1 };
+    PAGES[(at + step) % PAGES.len()].0
+}
+
+/// The page whose keys were pressed last this pass. Every press of a page's keys is consumed, so nothing else answers
+/// it. With Shift or Alt also held they are other keys (AltGr is Ctrl+Alt on Windows and types a character), which a
+/// shortcut match ignores: each press is judged by the modifiers it came with, since they may be up again by now.
+fn take_page_keys(ui: &egui::Ui) -> Option<Page> {
+    let pages: Vec<_> = PAGES.iter().filter_map(|(page, keys)| Some((*page, crate::shortcuts::parse(keys)?))).collect();
+    let mut pressed = None;
+    ui.input_mut(|i| {
+        i.events.retain(|event| {
+            let egui::Event::Key { key, pressed: true, modifiers, .. } = event else { return true };
+            if modifiers.shift || modifiers.alt {
+                return true;
+            }
+            let page = pages.iter().find(|(_, keys)| keys.logical_key == *key && modifiers.matches_logically(keys.modifiers));
+            pressed = page.map(|(page, _)| *page).or(pressed);
+            page.is_none()
+        });
+    });
+    pressed
+}
+
+/// Shows `page`. The keys and the Prev and Next buttons leave the focus where it is, so the change is said.
+fn go_to_page(ctx: &egui::Context, state: &mut VariablesState, page: Page) {
+    if state.page != page {
+        state.page = page;
+        announce(ctx, page_label(page), Politeness::Polite);
+        ctx.request_repaint();
+    }
+}
 
 // Use the same wide photo and narrower layer in all four examples.
 const PHOTO: Vec2 = vec2(88.0, 44.0);
@@ -332,7 +392,7 @@ fn description(ui: &mut egui::Ui, text: &'static str, picture: Option<Vec2>) {
     }
 }
 
-fn define_page(ui: &mut egui::Ui, layers: &[(u64, String, bool)], state: &mut VariablesState) {
+fn define_page(ui: &mut egui::Ui, layers: &[(u64, String, bool)], state: &mut VariablesState, table: &mut ValueTable) {
     let mut help = tl!("Variables let each data set control a layer's visibility, text or replacement pixels.");
     let mut picture = None;
     let layer_entries: Vec<Entry<u64>> = layers.iter().map(|(id, name, _)| Entry::new(*id, label(name))).collect();
@@ -386,7 +446,7 @@ fn define_page(ui: &mut egui::Ui, layers: &[(u64, String, bool)], state: &mut Va
         );
     }
     if let Some(i) = remove {
-        state.defs.remove(i);
+        table.remove_definition(&mut state.defs, i);
     }
     if Button::new(label(tl!("Add Variable"))).show(ui).clicked() {
         let n = state.defs.len() + 1;
@@ -409,15 +469,211 @@ fn default_data_set_name(sets: &[DataSetRow]) -> String {
     }
 }
 
+const NAME: ColumnKey = ColumnKey::new("name");
+const VALUE: ColumnKey = ColumnKey::new("value");
+const LAYER: ColumnKey = ColumnKey::new("layer");
+
+/// View state belongs to this opening of the dialog, never to the data sent to the engine.
+struct ValueTable {
+    sort: ColumnSort,
+    /// Index in Define order. Names can change or repeat, and sorting only moves displayed rows.
+    selected: Option<usize>,
+    /// The editor writes through to the form, but the table keeps the pre-edit summary until blur.
+    editing: Option<String>,
+    /// Missing values are filled once per set of definitions or imported data.
+    values_filled: bool,
+}
+
+impl Default for ValueTable {
+    fn default() -> Self {
+        Self { sort: ColumnSort::ascending(NAME), selected: None, editing: None, values_filled: false }
+    }
+}
+
+fn value_summary(value: &Cell, ty: &str) -> String {
+    match value {
+        Cell::Flag(true) => tl!("Visible").to_string(),
+        Cell::Flag(false) => tl!("Invisible").to_string(),
+        Cell::Text(path) if ty == "pixelReplacement" => {
+            // Paths in an imported set can use either separator on any platform.
+            if let (Some(first), Some(last)) = (path.find(['/', '\\']), path.rfind(['/', '\\']))
+                && first < last
+            {
+                format!("{}...{}", &path[..=first], &path[last..])
+            } else {
+                path.clone()
+            }
+        }
+        Cell::Text(text) => text.split(['\r', '\n']).next().unwrap_or_default().to_string(),
+    }
+}
+
+struct ValueRow<'a> {
+    index: usize,
+    cell: usize,
+    def: &'a VarDef,
+    value: String,
+    layer: &'a str,
+}
+
+struct ValueRows<'a>(Vec<ValueRow<'a>>);
+
+impl DisplayOrder<usize> for ValueRows<'_> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn key(&self, at: usize) -> usize {
+        self.0[at].index
+    }
+    fn index_of(&self, key: &usize) -> Option<usize> {
+        self.0.iter().position(|row| row.index == *key)
+    }
+    fn text(&self, at: usize) -> Option<Cow<'_, str>> {
+        self.0.get(at).map(|row| Cow::Borrowed(row.def.name.as_str()))
+    }
+}
+
+impl ItemSource<usize> for ValueRows<'_> {}
+
+impl ValueTable {
+    fn remove_definition(&mut self, defs: &mut Vec<VarDef>, index: usize) {
+        defs.remove(index);
+        self.selected = match self.selected {
+            Some(i) if i == index => None,
+            Some(i) if i > index => Some(i - 1),
+            other => other,
+        };
+    }
+
+    // Each visit starts in name order. Keep the selected variable, even if its row moves.
+    fn page_changed(&mut self, previous: Page, current: Page) {
+        if previous != current && current == Page::DataSets {
+            self.sort = ColumnSort::ascending(NAME);
+            self.values_filled = false;
+        }
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, defs: &[VarDef], layers: &[(u64, String, bool)], set: &mut DataSetRow, cur: usize) {
+        let previous = self.selected;
+        // The first stored entry still wins when an input contains duplicate keys.
+        let mut cells = HashMap::with_capacity(set.values.len());
+        for (index, value) in set.values.iter().enumerate() {
+            cells.entry(value.variable.as_str()).or_insert(index);
+        }
+        let mut layer_names = HashMap::with_capacity(layers.len());
+        for (id, name, _) in layers {
+            layer_names.entry(*id).or_insert(name.as_str());
+        }
+        let mut rows = ValueRows(Vec::with_capacity(defs.len()));
+        for (index, def) in defs.iter().enumerate() {
+            let Some(&cell) = cells.get(def.name.as_str()) else { continue };
+            let layer = layer_names.get(&def.layer).copied().unwrap_or_default();
+            let preview = self.editing.as_ref().filter(|_| previous == Some(index));
+            let value = preview.cloned().unwrap_or_else(|| value_summary(&set.values[cell].value, &def.ty));
+            rows.0.push(ValueRow { index, cell, def, value, layer });
+        }
+        sort_rows(&mut rows.0, Some(&self.sort), |a, b, column| {
+            if *column == VALUE {
+                a.value.cmp(&b.value)
+            } else if *column == LAYER {
+                a.layer.cmp(b.layer)
+            } else {
+                a.def.name.cmp(&b.def.name)
+            }
+        });
+        let Some(first) = rows.0.first() else { return };
+        let mut selected = previous.unwrap_or(first.index);
+        let columns = vec![
+            ColumnSpec::new(NAME, label(tl!("Name")), ColumnWidth::fill(1.0)).sortable(),
+            ColumnSpec::new(VALUE, label(tl!("Value")), ColumnWidth::fill(1.0)).sortable(),
+            ColumnSpec::new(LAYER, label(tl!("Layer")), ColumnWidth::fill(1.0)).sortable(),
+        ];
+        let table = Table::<usize>::new(label(tl!("Data Set Values")), columns)
+            .plain_header_menu(true)
+            .select(SelectMode::Single)
+            .selection(Bind::given(Selection::single(selected)))
+            .sort(Some(self.sort.clone()))
+            .min_rows(4)
+            .max_rows(8)
+            .show_items(ui, &rows, &mut |_, cx| {
+                let row = &rows.0[cx.at];
+                let (icon, kind) = match row.def.ty.as_str() {
+                    "visibility" => ("eye", tl!("Visibility")),
+                    "pixelReplacement" => ("image", tl!("Pixel Replacement")),
+                    _ => ("type", tl!("Text Replacement")),
+                };
+                ListRow::new(label(&row.def.name))
+                    .icon(IconSpec::svg(IconId::new(icon)))
+                    .accessible_name(crate::i18n::fmt(tl!("{name}, {kind}"), &[("kind", kind), ("name", &row.def.name)]))
+                    .cells(cx.cells())
+                    .cell(VALUE, label(&row.value))
+                    .cell(LAYER, label(row.layer))
+            });
+        for event in table.events {
+            match event {
+                CollectionEvent::Column(ColumnEvent::Sort { key, descending, .. }) => {
+                    self.sort = ColumnSort::new(key, descending);
+                    ui.ctx().request_repaint();
+                }
+                CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => {
+                    if let Some(key) = keys.last() {
+                        selected = *key;
+                    }
+                }
+                CollectionEvent::ContextMenu(request) => selected = request.key,
+                CollectionEvent::Activate(key) => selected = key,
+                _ => {}
+            }
+        }
+        // Resolve the pick against the rows the user saw before a blur can reorder the Value column.
+        let was_editing = self.editing.take().is_some();
+        let Some(row) = rows.0.into_iter().find(|r| r.index == selected) else { return };
+        self.selected = Some(selected);
+        let cell = &mut set.values[row.cell];
+        let mut editing = false;
+        with_env(
+            ui,
+            |env| env.id_salt = Some(egui::Id::unique((cur, &row.def.name))),
+            |ui| {
+                Row::new().show(ui, |ui, _| {
+                    Text::new(label(&row.def.name)).show(ui);
+                    match &mut cell.value {
+                        Cell::Flag(on) => {
+                            if Checkbox::new(Bind::bound(on)).label(label(tl!("Visible"))).show(ui).value().is_some() {
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                        Cell::Text(text) => {
+                            let edit = TextField::new(label(&row.def.name), Bind::bound(text)).show(ui);
+                            // The text part holds egui focus for the field, even across Enter or Escape.
+                            editing = craft::ui::runtime::focus::is_focused(ui.ctx(), edit.response.id);
+                        }
+                    }
+                });
+            },
+        );
+        self.editing = editing.then_some(row.value);
+        if was_editing && !editing {
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
 /// Edits one data set; returns the row an Apply click asked for.
-fn data_sets_page(ui: &mut egui::Ui, state: &mut VariablesState) -> Option<usize> {
+fn data_sets_page(ui: &mut egui::Ui, state: &mut VariablesState, layers: &[(u64, String, bool)], table: &mut ValueTable) -> Option<usize> {
     if state.defs.is_empty() {
         Text::new(label(tl!("Define at least one variable first."))).show(ui);
         return None;
     }
-    state.fill_values();
+    if !table.values_filled {
+        for set in &mut state.data_sets {
+            set.fill_values(&state.defs);
+        }
+        table.values_filled = true;
+    }
     state.clamp();
     let total = state.data_sets.len();
+    let previous = state.cur;
     Row::new().show(ui, |ui, _| {
         if IconButton::new(IconId::new("chevron_left")).label(label(tl!("Previous Data Set"))).enabled(state.cur > 0).show(ui).clicked() {
             state.cur -= 1;
@@ -432,9 +688,10 @@ fn data_sets_page(ui: &mut egui::Ui, state: &mut VariablesState) -> Option<usize
         }
         if Button::new(label(tl!("New"))).show(ui).clicked() {
             let name = default_data_set_name(&state.data_sets);
-            state.data_sets.push(DataSetRow { name, values: Vec::new() });
+            let mut set = DataSetRow { name, values: Vec::new() };
+            set.fill_values(&state.defs);
+            state.data_sets.push(set);
             state.cur = state.data_sets.len() - 1;
-            state.fill_values();
         }
         if total > 0 && Button::new(label(tl!("Delete"))).show(ui).clicked() {
             state.data_sets.remove(state.cur);
@@ -442,29 +699,12 @@ fn data_sets_page(ui: &mut egui::Ui, state: &mut VariablesState) -> Option<usize
         }
     });
     let cur = state.cur;
-    let defs = state.defs.clone();
+    if previous != cur || total != state.data_sets.len() {
+        table.editing = None;
+    }
     let set = state.data_sets.get_mut(cur)?;
     TextField::new(label(tl!("Name")), Bind::bound(&mut set.name)).show(ui);
-    for (i, def) in defs.iter().enumerate() {
-        let Some(value) = set.values.iter_mut().find(|v| v.variable == def.name) else { continue };
-        with_env(
-            ui,
-            |env| env.id_salt = Some(egui::Id::unique(i)),
-            |ui| {
-                Row::new().show(ui, |ui, _| {
-                    Text::new(label(&def.name)).show(ui);
-                    match &mut value.value {
-                        Cell::Flag(on) => {
-                            Checkbox::new(Bind::bound(on)).label(label(tl!("Visible"))).show(ui);
-                        }
-                        Cell::Text(text) => {
-                            TextField::new(label(&def.name), Bind::bound(text)).show(ui);
-                        }
-                    }
-                });
-            },
-        );
-    }
+    table.show(ui, &state.defs, layers, set, cur);
     Button::new(label(tl!("Apply"))).show(ui).clicked().then_some(cur)
 }
 
@@ -477,36 +717,80 @@ impl StackDialog for VariablesDialog {
 
     /// An Apply click files its row in `apply` for [`take`]. A click is the pass's own input, so a second pass
     /// of the frame does not file it again.
-    fn show(&mut self, ui: &mut egui::Ui, _stack: &DialogStack) -> Option<DialogResult<VariablesAnswer>> {
-        let VariablesDialog { state, layers, apply, opening } = self;
-        let mut form = FormDialog::new(label(tl!("Variables")), Bind::bound(state));
+    fn show(&mut self, ui: &mut egui::Ui, stack: &DialogStack) -> Option<DialogResult<VariablesAnswer>> {
+        let id = self.id();
+        let VariablesDialog { state, layers, apply, opening, table, proposed, page_picker_revision } = self;
+        let previous = state.page;
+        let mut reset = false;
+        // A dialog over this one keeps the keys from it. An open list or menu of this one takes them and they do
+        // nothing: Enter there picks the row its own keys reached, which a page change under it would not move.
+        // The keys are taken here, before anything else can answer them. Their page shows after the form, so the
+        // page that is up still gets the input that came before them in this pass.
+        let keyed = if stack.is_top(id) && !ui.is_sizing_pass() { take_page_keys(ui).filter(|_| overlay::open_popups(ui.ctx()).is_empty()) } else { None };
+        // Prev and Next stand under OK and Cancel; a pick of either reads as index 2 or 3.
+        let turn = |text: &str, key: &'static str| FooterButton::new(label(text), DialogRole::Other).key(key).stays_open(true);
+        let pages = page_entries();
+        let mut form = FormDialog::new(label(tl!("Variables")), Bind::bound(&mut *state))
+            .button_place(ButtonPlace::Side)
+            .extra_buttons([turn(tl!("Prev"), "prev"), turn(tl!("Next"), "next")])
+            .on_reset(|_| reset = true);
         if let Some(opening) = opening.take() {
             form = form.opening(opening);
         }
         let mut asked = None;
         let shown = form.show(ui, |ui, _form, state| {
-            let mut page = if state.page == Page::Define { 0 } else { 1 };
-            let strip = TabStrip::new(label(tl!("Variables")))
-                .kind(TabKind::Text)
-                .shown(page)
-                .show_items(ui, &Pages, &mut |key, _| Tab::new(label(if *key == 0 { tl!("Define") } else { tl!("Data Sets") })));
-            for event in strip.response.events {
-                if let CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } = event
-                    && let Some(key) = keys.into_iter().last()
-                {
-                    page = key.min(1);
+            // The open list proposes each row the keys reach; only a pick is a page change. Escape or a press outside
+            // drops the proposal.
+            let events = Select::new(label(tl!("Page")), Bind::given(proposed.unwrap_or(state.page)), &pages).id_salt(*page_picker_revision).show(ui).events;
+            match (events.committed(), events.last()) {
+                (Some(page), _) => {
+                    state.page = *page;
+                    *proposed = None;
                 }
+                (None, Some(event)) => *proposed = event.value().copied(),
+                (None, None) => {}
             }
-            state.page = if page == 0 { Page::Define } else { Page::DataSets };
+            table.page_changed(previous, state.page);
             if layers.is_empty() {
                 Notice::new(Tone::Info, label(tl!("Open a document to define variables."))).layout(NoticeLayout::Centred).show(ui);
+            } else if let Some(page) = proposed.filter(|page| *page != state.page) {
+                // The preview uses its own widgets and a copy of the form. It can show default values while the
+                // committed data and table state stay intact.
+                let mut look = state.clone();
+                ui.push_id("variables-page-preview", |ui| match page {
+                    Page::Define => define_page(ui, layers, &mut look),
+                    Page::DataSets => {
+                        let mut view = ValueTable { selected: table.selected.clone(), ..ValueTable::default() };
+                        data_sets_page(ui, &mut look, layers, &mut view);
+                    }
+                });
             } else if state.page == Page::Define {
-                define_page(ui, layers, state);
+                define_page(ui, layers, state, table);
             } else {
-                asked = data_sets_page(ui, state);
+                asked = data_sets_page(ui, state, layers, table);
             }
             true
         });
+        let turn = match shown.picked {
+            Some(pick @ (2 | 3)) => Some(step_page(state.page, pick == 2)),
+            _ => keyed,
+        };
+        if let Some(page) = turn {
+            if proposed.take().is_some() {
+                *page_picker_revision = page_picker_revision.wrapping_add(1);
+                ui.ctx().request_repaint();
+            }
+            let from = state.page;
+            go_to_page(ui.ctx(), state, page);
+            table.page_changed(from, state.page);
+        }
+        if reset {
+            // Reset restores the opening definitions, so an edited index may now refer to another variable.
+            *table = ValueTable::default();
+        }
+        if reset || asked.is_some() || state.page != Page::DataSets {
+            table.editing = None;
+        }
         if asked.is_some() {
             *apply = asked;
         }
@@ -527,14 +811,37 @@ impl StackDialog for VariablesDialog {
 
     fn set_json_field(&mut self, _ctx: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         let bad = |e: serde_json::Error| format!("`{field}` is not valid: {e}");
+        let previous_cur = self.state.cur;
         match field {
-            "defs" => self.state.defs = serde_json::from_value(value).map_err(bad)?,
-            "dataSets" => self.state.data_sets = serde_json::from_value(value).map_err(bad)?,
-            "page" => self.state.page = serde_json::from_value(value).map_err(bad)?,
+            "defs" => {
+                self.state.defs = serde_json::from_value(value).map_err(bad)?;
+                self.table.selected = None;
+                self.table.values_filled = false;
+            }
+            "dataSets" => {
+                self.state.data_sets = serde_json::from_value(value).map_err(bad)?;
+                self.table.values_filled = false;
+            }
+            "page" => {
+                let page = serde_json::from_value(value).map_err(bad)?;
+                let had_proposal = self.proposed.take().is_some();
+                if had_proposal || self.state.page != page {
+                    self.page_picker_revision = self.page_picker_revision.wrapping_add(1);
+                }
+                if self.state.page == page {
+                    return Ok(());
+                }
+                self.table.page_changed(self.state.page, page);
+                self.state.page = page;
+            }
             "cur" => self.state.cur = usize::try_from(serde_json::from_value::<u64>(value).map_err(bad)?).unwrap_or(usize::MAX),
             _ => return Err(format!("the Variables dialog has no field `{field}`")),
         }
         self.state.clamp();
+        // Setting the already displayed Data Set does not blur its value editor.
+        if field != "cur" || self.state.cur != previous_cur {
+            self.table.editing = None;
+        }
         Ok(())
     }
 }
@@ -595,6 +902,7 @@ pub(crate) fn take(app: &mut PhotocraftApp, _ctx: &egui::Context) {
                     fresh.cur = state.cur;
                     fresh.clamp();
                     dialog.state = fresh;
+                    dialog.table.values_filled = false;
                 }
             }
             Err(error) => app.ui.status = error,

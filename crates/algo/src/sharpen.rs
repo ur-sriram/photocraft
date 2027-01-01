@@ -80,6 +80,11 @@ pub(crate) fn with_one_channel<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Read on the calling thread before dispatching tiles to workers.
+pub(crate) fn one_channel() -> bool {
+    ONE_CHANNEL.with(std::cell::Cell::get)
+}
+
 std::thread_local! {
     static ALPHA_KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -112,7 +117,7 @@ pub(crate) fn alpha_kept() -> bool {
 /// measured.
 pub(crate) fn lab_ab_mid(mode: photocraft_color::ColorMode, sample: photocraft_color::SampleType) -> Option<f32> {
     let lab16 = mode == photocraft_color::ColorMode::Lab && sample == photocraft_color::SampleType::U16;
-    (lab16 && !ONE_CHANNEL.with(std::cell::Cell::get)).then_some(128.0 / 255.0)
+    (lab16 && !one_channel()).then_some(128.0 / 255.0)
 }
 
 /// The value a residual is added to for channel `c`.
@@ -130,7 +135,7 @@ pub(crate) fn high_pass(src: &Image, out: Rect, ctx: &Ctx, radius: f32) -> Vec<f
 /// [`high_pass`] adding `ab_mid` ([`lab_ab_mid`]) to channels 1 and 2 instead of 0.5.
 pub(crate) fn high_pass_with(src: &Image, out: Rect, ctx: &Ctx, radius: f32, ab_mid: Option<f32>) -> Vec<f32> {
     if let Some(boxes) = crate::blur::box_widths(&crate::FilterParams::HighPass { radius }) {
-        let mut blurred = crate::blur::box_passes(src, out, ctx.alpha, &boxes);
+        let mut blurred = crate::blur::box_passes(src, out, ctx.alpha, &boxes, false);
         high_pass_residual(&mut blurred, &src.crop(out), src.ch, ctx.alpha, ab_mid);
         return blurred;
     }

@@ -50,6 +50,8 @@ pub mod brush_preset_cmds;
 pub mod channel_cmds;
 #[cfg(test)]
 mod channel_mixer_refusals_tests;
+#[cfg(test)]
+mod clip_refused_tests;
 pub mod color_cmds;
 #[cfg(test)]
 mod color_lookup_refusals_tests;
@@ -105,6 +107,8 @@ mod history_brush_future_source_tests;
 pub mod history_cmds;
 pub mod history_menu_cmds;
 pub mod history_options_cmds;
+#[cfg(test)]
+mod history_select_channel_view_tests;
 pub mod history_select_cmds;
 pub mod history_source_cmds;
 #[cfg(test)]
@@ -163,6 +167,8 @@ pub mod mask_view_cmds;
 pub mod migrate_cmds;
 pub mod mode_cmds;
 pub mod multichannel_cmds;
+#[cfg(test)]
+mod new_document_gray_fill_tests;
 #[cfg(test)]
 mod new_document_history_name_tests;
 #[cfg(test)]
@@ -350,6 +356,9 @@ mod parse_hex_tests {
 
 #[cfg(test)]
 mod color_balance_identity_tests;
+
+#[cfg(test)]
+mod fill_path_locked_transparency_tests;
 
 #[cfg(test)]
 mod fill_path_preserve_tests;

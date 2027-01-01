@@ -102,6 +102,9 @@ pub(crate) struct Pending {
     id: PickId,
     #[cfg(not(target_arch = "wasm32"))]
     request: PickRequest,
+    /// The embedded type describes the bytes and must not override a typed suffix.
+    #[cfg(not(target_arch = "wasm32"))]
+    embedded: bool,
     #[cfg(not(target_arch = "wasm32"))]
     recovery: Option<DialogId>,
     /// The web dialog's answer.
@@ -109,6 +112,14 @@ pub(crate) struct Pending {
     answer: std::sync::mpsc::Receiver<Option<FileDialogAnswer>>,
     then: Then,
 }
+
+/// The purpose of the Video Frames to Layers picker: its remembered folder is its own (#26744).
+const FOOTAGE_PURPOSE: &str = "video-frames";
+
+/// The extensions of the Video file type of the Video Frames to Layers picker, as the reference
+/// application lists them (#26744).
+const FOOTAGE_EXTS: &[&str] =
+    &["264", "3gp", "3gpp", "avc", "avi", "f4v", "flv", "m4v", "mov", "mp4", "mpe", "mpeg", "mpg", "mts", "mxf", "r3d", "ts", "vob", "wm", "wmv"];
 
 /// The error of a cancelled dialog: not reported, since backing out is the user's choice.
 pub(crate) const CANCELLED: &str = "cancelled";
@@ -133,6 +144,7 @@ pub(crate) fn path_strings(picked: &Picked) -> Vec<String> {
 
 enum SaveKind {
     Document,
+    Embedded(String),
     SaveAs,
     Unnamed,
     Export,
@@ -231,7 +243,7 @@ impl PhotocraftApp {
             request.fallback = true;
         }
         let id = self.framework.files().pick(request.clone());
-        Ok(Pending { image_processor_source_owner: None, id, request, recovery: None, then })
+        Ok(Pending { image_processor_source_owner: None, id, request, embedded: false, recovery: None, then })
     }
 
     /// Shows the web dialog of [`Services::file_dialog`](crate::Services::file_dialog) for
@@ -311,6 +323,29 @@ impl PhotocraftApp {
         })
     }
 
+    /// File › Import › Video Frames to Layers (#26744): ask for one file. All Formats comes first,
+    /// so the picker starts on it, then the footage types. All Formats is every file, and also names
+    /// what File › Open reads: the macOS panel has no type menu and allows only the extensions the
+    /// request names. The request names no folder of its own after the first time: the file service
+    /// starts it where the last file of this purpose was picked, and before that in the folder of
+    /// the most recent file. `then` gets the chosen path (on the web, where there are no paths, the
+    /// file's name).
+    pub(crate) fn ask_footage_file(&mut self, then: impl FnOnce(&mut Self, String) -> Result<Value, String> + 'static) -> Result<Value, String> {
+        // The command reads a path, and a browser's picker answers with contents.
+        if cfg!(target_arch = "wasm32") {
+            return Err(tl!("Video Frames to Layers is unavailable on the web").to_string());
+        }
+        let all_formats: Vec<&str> = std::iter::once("*").chain(filters::OPEN_EXTS.iter().copied()).collect();
+        let mut request = PickRequest::open(FOOTAGE_PURPOSE).filter(tl!("All Formats"), &all_formats).filter(tl!("Video"), FOOTAGE_EXTS);
+        if let Some(dir) = last_used_dir(&self.ui.recent_files) {
+            request = request.default_directory(dir);
+        }
+        self.ask_file(request, move |app, picked| {
+            let (PickedFile::Path(path) | PickedFile::Contents(path, _)) = picked_files(picked)?.into_iter().next().ok_or(CANCELLED)?;
+            then(app, path)
+        })
+    }
+
     /// Ask where to save: `then` gets the chosen path as the file service settled it: with a
     /// lowercase extension when Preferences ▸ File Handling › Lowercase Extension is on (its
     /// default), and the suggested extension added to a bare name. The service asks whether to
@@ -322,6 +357,22 @@ impl PhotocraftApp {
     /// the document the dialog was asked for.
     pub(crate) fn pick_save(&mut self, suggested: &str, then: impl FnOnce(&mut Self, String) -> Result<Value, String> + 'static) -> Result<Value, String> {
         self.pick_save_in(suggested, SaveKind::Document, None, Listed::All, None, then)
+    }
+
+    /// Convert to Linked writes the original bytes. Only offer their type when known.
+    pub(crate) fn pick_save_embedded(
+        &mut self,
+        suggested: &str,
+        extension: Option<String>,
+        then: impl FnOnce(&mut Self, String) -> Result<Value, String> + 'static,
+    ) -> Result<Value, String> {
+        let Some(extension) = extension else { return self.pick_save(suggested, then) };
+        let result = self.pick_save_in(suggested, SaveKind::Embedded(extension), None, Listed::All, None, then)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pending) = &mut self.file_dialog {
+            pending.embedded = true;
+        }
+        Ok(result)
     }
 
     /// [`Self::pick_save`] with a picker titled `title` on every platform that shows one (Contact Sheet II's
@@ -456,7 +507,11 @@ impl PhotocraftApp {
             }
         }
         let formats = self.listed_formats(listed);
-        let mut request = save_request(if export { "export" } else { "document" }, &suggested.to_string_lossy(), copy, formats.as_ref());
+        let mut request = if let SaveKind::Embedded(ext) = &kind {
+            filters::embedded_save_request(&suggested, ext)
+        } else {
+            save_request(if export { "export" } else { "document" }, &suggested.to_string_lossy(), copy, formats.as_ref())
+        };
         if matches!(kind, SaveKind::Unnamed) && !cfg!(target_arch = "wasm32") {
             request.file_name = None;
         }
@@ -518,6 +573,18 @@ impl PhotocraftApp {
         self.pick_file_bytes_filtered(&[], then)
     }
 
+    /// Leave a desktop path unread for the footage loader, which applies its own size limits.
+    pub(crate) fn pick_footage(&mut self, then: impl FnOnce(&mut Self, PickedFile) -> Result<Value, String> + 'static) -> Result<Value, String> {
+        let mut request = filters::footage_request(cfg!(target_os = "macos"));
+        if let Some(dir) = last_used_dir(&self.ui.recent_files) {
+            request = request.directory(dir);
+        }
+        self.ask_file(request, move |app, answer| {
+            let file = picked_files(answer)?.into_iter().next().ok_or(CANCELLED)?;
+            then(app, file)
+        })
+    }
+
     /// Same asynchronous picker, with a platform-native extension filter (desktop and web).
     pub(crate) fn pick_file_bytes_filtered(
         &mut self,
@@ -536,6 +603,22 @@ impl PhotocraftApp {
         then: impl FnOnce(&mut Self, PickedFile) -> Result<Value, String> + 'static,
     ) -> Result<Value, String> {
         let request = self.open_file_request(PickKind::Open, None, extensions);
+        self.pick_path_or_contents(request, then)
+    }
+
+    pub(crate) fn pick_new_video_layer(&mut self, then: impl FnOnce(&mut Self, PickedFile) -> Result<Value, String> + 'static) -> Result<Value, String> {
+        let mut request = filters::footage_filters(PickRequest::new(PickKind::Open, "file"));
+        if let Some(dir) = last_used_dir(&self.ui.recent_files) {
+            request = request.directory(dir);
+        }
+        self.pick_path_or_contents(request, then)
+    }
+
+    fn pick_path_or_contents(
+        &mut self,
+        request: PickRequest,
+        then: impl FnOnce(&mut Self, PickedFile) -> Result<Value, String> + 'static,
+    ) -> Result<Value, String> {
         self.ask_file(request, move |app, picked| {
             let file = picked_files(picked)?.into_iter().next().ok_or(CANCELLED)?;
             then(app, file)
@@ -722,8 +805,15 @@ impl PhotocraftApp {
         self.ask_file(request, |app, picked| {
             match picked {
                 Picked::Paths(_) => {
-                    // The order the dialog returns, not name order; the last is active.
-                    app.open_paths_in_order(&path_strings(&picked));
+                    // An SVG asks for its size first (#8910); the rest open in the order the dialog returns them,
+                    // the last is active.
+                    let (svgs, rest): (Vec<String>, Vec<String>) = path_strings(&picked).into_iter().partition(|p| crate::svg_open_ui::asks(p));
+                    app.open_paths_in_order(&rest);
+                    for path in svgs {
+                        if let Err(e) = crate::svg_open_ui::ask(app, &path, None) {
+                            app.open_failed(&crate::file_open::display_name(&path), &e);
+                        }
+                    }
                 }
                 Picked::Contents(files) => app.open_contents(files),
                 Picked::Saved { .. } | Picked::Cancelled | Picked::Unavailable(_) | Picked::Failed(_) | Picked::Downloaded(_) => return Err(UNEXPECTED.into()),
@@ -755,16 +845,16 @@ impl PhotocraftApp {
     }
 
     /// File › Open as Smart Object…: the File › Open dialog (same filters, several files); each
-    /// chosen file opens as its own document holding one embedded smart object, in name order,
-    /// reporting each failure as File › Open does.
+    /// chosen file opens as its own document holding one embedded smart object, in the order the
+    /// dialog hands them over, reporting each failure as File › Open does.
     pub fn open_dialog_as_smart_object(&mut self) -> Result<Value, String> {
         let request = self.open_many_request();
         self.ask_file(request, |app, picked| {
             let Picked::Paths(_) = picked else { return Err(UNEXPECTED.into()) };
-            // Each file is a tracked open job like File › Open's, in name order. No `show_if_open`:
-            // the file opens as another document even when it is already open.
-            let mut paths: Vec<String> = path_strings(&picked).iter().map(|p| crate::file_open::absolute(p)).collect();
-            paths.sort_by(|a, b| crate::file_open::natural_cmp(a, b));
+            // Each file is a tracked open job like File › Open's, in the order the dialog hands them over, the last one
+            // active (#28779, as File › Open since #14056). No `show_if_open`: the file opens as another document even
+            // when it is already open.
+            let paths: Vec<String> = path_strings(&picked).iter().map(|p| crate::file_open::absolute(p)).collect();
             let batch = crate::jobs_ui::begin_batch(app);
             for (seq, path) in paths.iter().enumerate() {
                 let order = crate::jobs_ui::OpenOrder { batch, seq };
@@ -839,9 +929,49 @@ impl PhotocraftApp {
         result
     }
 
+    /// [`Self::with_document`] for a `run` whose view sync must not reach the document the user is
+    /// in. The sync sees `id` become active and resets what a switch resets: the Paths panel
+    /// selection, mask targets, anchor selection, a Pen path or box not yet applied, and tool
+    /// options. The user did not switch, so when another document is active, the interface state
+    /// and the warp sessions are as they were once `run` returns.
+    pub(crate) fn with_unvisited_document<T>(&mut self, id: DocId, run: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+        if self.session.active().is_some_and(|d| d.doc.id == id) {
+            return run(self);
+        }
+        let mut ui = self.ui.clone();
+        let path_document = self.path_document.clone();
+        // What `run` itself would commit, end or drop on finding another document active.
+        self.ui.pen = None;
+        self.ui.text_edit = None;
+        self.ui.direct_selection = Default::default();
+        self.ui.type_transform = None;
+        self.ui.cam_transform = None;
+        let puppet = self.distort.puppet.take();
+        let perspective = self.distort.perspective.take();
+        let result = self.with_document(id, run);
+        ui.status = std::mem::take(&mut self.ui.status);
+        ui.status_error = self.ui.status_error;
+        self.ui = ui;
+        self.path_document = path_document;
+        self.distort.puppet = puppet;
+        self.distort.perspective = perspective;
+        // The engine's tool state follows the mask target of the user's document again.
+        self.sync_mask_targets();
+        result
+    }
+
     /// The active document's id, for [`Self::refocus`].
     pub(crate) fn active_doc_id(&self) -> Result<DocId, String> {
         Ok(self.session.active().ok_or("no document")?.doc.id)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn save_extension_policy(&self) -> craft::dialogs::service::ExtensionPolicy {
+        craft::dialogs::service::ExtensionPolicy {
+            lowercase: self.session.prefs().file_handling.lowercase_extension,
+            add_suggested: true,
+            picked_type: !self.file_dialog.as_ref().is_some_and(|pending| pending.embedded),
+        }
     }
 
     /// Shows the queued native pickers with `parent` (the window) as their parent and settles the
@@ -851,11 +981,7 @@ impl PhotocraftApp {
     /// always add the suggested extension to a bare name (the format follows the extension).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn pump_files(&mut self, parent: &eframe::Frame) {
-        let policy = craft::dialogs::service::ExtensionPolicy {
-            lowercase: self.session.prefs().file_handling.lowercase_extension,
-            add_suggested: true,
-            picked_type: true,
-        };
+        let policy = self.save_extension_policy();
         // PLAN: `Services::file_panels: Option<craft::dialogs::FilePanels>` is dialogs-w59's field.
         let Some(panels) = self.services.file_panels.as_mut() else { return };
         panels.set_extension_policy(policy);
@@ -896,17 +1022,26 @@ impl PhotocraftApp {
     }
 }
 
+/// The web host uses File › Open's filters for None. An empty list leaves the browser's accept attribute empty.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn web_open_extensions(request: &PickRequest) -> Option<Vec<String>> {
+    let first = request.filters.first()?;
+    if first.extensions.iter().any(|e| e == "*") {
+        return Some(Vec::new());
+    }
+    if first.extensions.iter().map(String::as_str).eq(filters::OPEN_EXTS.iter().copied()) {
+        return None;
+    }
+    Some(request.filters.iter().flat_map(|f| f.extensions.iter().cloned()).collect())
+}
+
 /// The web dialog request for `request`.
 #[cfg(target_arch = "wasm32")]
 fn web_request(request: &PickRequest) -> FileDialogRequest {
     let initial_dir = request.directory.as_ref().map(|d| path_string(d));
     match request.kind {
         PickKind::Open | PickKind::OpenMany => {
-            // File › Open's types (All Formats first) leave the dialog open to every file; a
-            // command's own types narrow it to all of their extensions (Color Table's ACT, ACO
-            // and PAL).
-            let file_open = request.filters.first().is_some_and(|f| f.extensions.iter().map(String::as_str).eq(filters::OPEN_EXTS.iter().copied()));
-            let extensions = (!file_open && !request.filters.is_empty()).then(|| request.filters.iter().flat_map(|f| f.extensions.iter().cloned()).collect());
+            let extensions = web_open_extensions(request);
             FileDialogRequest::Open { multiple: request.kind == PickKind::OpenMany, initial_dir, extensions }
         }
         PickKind::Folder => FileDialogRequest::Folder { initial_dir },
@@ -1025,8 +1160,15 @@ fn picked_files(picked: Picked) -> Result<Vec<PickedFile>, String> {
 mod tests;
 
 #[cfg(test)]
+mod new_video_layer_filter_tests;
+
+#[cfg(test)]
 #[path = "file_dialog/open_as_single_file_tests.rs"]
 mod open_as_single_file_tests;
+
+#[cfg(test)]
+#[path = "file_dialog/open_as_smart_object_order_tests.rs"]
+mod open_as_smart_object_order_tests;
 
 #[cfg(test)]
 #[path = "file_dialog/place_title_tests.rs"]
@@ -1206,6 +1348,10 @@ mod save_dialog_title_tests;
 #[cfg(test)]
 #[path = "file_dialog/replace_title_tests.rs"]
 mod replace_title_tests;
+
+#[cfg(test)]
+#[path = "file_dialog/replace_footage_filter_tests.rs"]
+mod replace_footage_filter_tests;
 #[cfg(test)]
 #[path = "file_dialog/scripts_browse_title_tests.rs"]
 mod scripts_browse_title_tests;

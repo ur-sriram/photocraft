@@ -156,7 +156,7 @@ impl State {
     }
 
     fn operation(&self, fields: &DialogFields, action: &str) -> Value {
-        let mut operation = json!({"action":action,"fields":command_params(fields)});
+        let mut operation = json!({"action":action,"fields":command_params(&DialogFields::new(), fields)});
         if let Some(packet) = &self.packet {
             operation["base"] = json!(packet.as_ref());
         }
@@ -395,7 +395,14 @@ fn import(app: &mut PhotocraftApp, owner: Owner, packet: &str, mode: &str) -> Re
     let merged = result["packet"].as_str().ok_or_else(|| tl!("The metadata template has no packet.").to_owned())?;
     let pages = Pages { camera: result["camera"].clone(), gps: result["gps"].clone(), history: result["history"].as_str().unwrap_or_default().to_owned() };
     let dialog = app.framework.dialogs.get_mut_by_id::<FileInfoDialog>(owner.id).ok_or_else(changed)?;
-    dialog.fields = initial_fields(&result["fields"]);
+    // A template has Basic fields only: the audio and video fields the draft holds stay, and so does `loop`.
+    let mut imported = initial_fields(&result["fields"]);
+    for key in super::media::EDITABLE.into_iter().chain(["loop"]) {
+        if let Some(value) = dialog.fields.get(key) {
+            imported.set(key, value.clone());
+        }
+    }
+    dialog.fields = imported;
     dialog.templates.packet = Some(merged.into());
     dialog.templates.imports = dialog.templates.imports.then(Import { base, mode: mode.to_owned(), packet: packet.into(), pages: std::sync::Arc::new(pages) });
     dialog.show_pages();

@@ -1,6 +1,8 @@
 use super::{EngineError, Result, Session, Value, json};
 
+mod media;
 mod templates;
+pub use media::normalize_media_date;
 pub use templates::{MAX_TEMPLATE_BYTES, merge_template, validate_template};
 
 // ---------- File Info (XMP) ----------
@@ -14,6 +16,10 @@ const INFO_FIELDS: [(&str, &str, &str); 6] = [
     ("copyright", "dc:rights", "Alt"),
     ("authorTitle", "photoshop:AuthorsPosition", ""),
 ];
+
+fn valid_xml_text(text: &str) -> bool {
+    text.chars().all(|c| matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}'))
+}
 
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
@@ -653,19 +659,17 @@ const EMPTY_PACKET: &str = "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNT
 /// although OK then replaces it with the empty starting packet. An edit shows the packet OK writes
 /// for it.
 pub fn file_info_preview(xmp: Option<&str>, info: &Value) -> String {
-    // Imports merge into `xmp` as the step does when it runs.
-    if let Some(imports) = info.get("imports").filter(|imports| !imports.is_null())
-        && let Ok(Some(merged)) = templates::import_all(xmp, imports)
-    {
-        return templates::write_basic(Some(&merged), info).unwrap_or(merged);
+    checked_file_info_preview(xmp, info).unwrap_or_else(|_| xmp.unwrap_or(EMPTY_PACKET).to_owned())
+}
+
+/// The all-or-nothing packet the Raw Data page can display, or the same validation failure as OK.
+pub fn checked_file_info_preview(xmp: Option<&str>, info: &Value) -> Result<String> {
+    if let Some(updated) = prepare_file_info(xmp, info)? {
+        return Ok(updated);
     }
-    if let Some(packet) = info.get("packet").and_then(Value::as_str) {
-        return templates::write_basic(Some(packet), info).unwrap_or_else(|_| packet.to_owned());
-    }
-    match xmp {
-        Some(stored) if rdf_end_tag(stored).is_none() && !stored.trim().is_empty() && !edits_file_info(&read_file_info(xmp), info) => stored.to_string(),
-        _ => templates::write_existing(xmp, info).unwrap_or_else(|_| xmp.unwrap_or_default().to_owned()),
-    }
+    // No prepared edit means OK will leave the original untouched. Raw Data still
+    // shows a starting packet for a document without meaningful XMP.
+    Ok(xmp.filter(|stored| !stored.trim().is_empty()).unwrap_or(EMPTY_PACKET).to_owned())
 }
 
 /// The File Info fields ([`read_file_info`]) the metadata `xmp` has after the template `imports`
@@ -676,18 +680,15 @@ pub fn imported_file_info(xmp: Option<&str>, imports: &Value) -> Option<Value> {
     Some(read_file_info(Some(&merged)))
 }
 
-/// Whether `info` changes any File Info field of `cur` ([`read_file_info`]), as [`write_file_info`]
-/// sees a change: a field differs from its stored value. The dialog submits all fields, including
-/// unchanged ones, and its keywords as one `; `-separated text, which counts as unchanged when it
-/// is the stored keywords joined as the dialog shows them or lists the same keywords.
-fn edits_file_info(cur: &Value, info: &Value) -> bool {
-    cur.as_object().is_some_and(|fields| fields.iter().any(|(key, value)| info.get(key).is_some_and(|v| !unchanged_file_info_value(key, v, value))))
-}
-
 fn unchanged_file_info_value(key: &str, value: &Value, stored: &Value) -> bool {
     if key != "keywords" {
         return value == stored;
     }
+    same_keywords(value, stored)
+}
+
+/// An unchanged dialog keyword display can be a string even though the packet stores a Bag.
+fn same_keywords(value: &Value, stored: &Value) -> bool {
     let joined = stored.as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "));
     (value.as_str().is_some() && value.as_str() == joined.as_deref()) || field_values("Bag", value) == field_values("Bag", stored)
 }
@@ -775,40 +776,73 @@ fn insert_read_only_pages(m: &mut serde_json::Map<String, Value>, exif: Option<&
     m.insert("history".into(), json!(file_history(xmp)));
 }
 
-pub(super) fn file_info(s: &mut Session, p: &Value) -> Result<Value> {
-    if let Some(operation) = p.get("template") {
-        return templates::operation(s, operation);
-    }
+/// The packet the edits of `p` leave on the metadata `xmp`, or `None` when they leave it as it is.
+/// Template `imports` (merged into `xmp` as the step runs) or a full `packet` replace the metadata
+/// first; the media and Basic edits of `p` then apply to the result.
+fn prepare_file_info(xmp: Option<&str>, p: &Value) -> Result<Option<String>> {
     // Imported template packets merge into the metadata the document has when this runs, so a
     // recorded step played on another document keeps that document's own properties.
     let imported = match p.get("imports") {
         None | Some(Value::Null) => None,
-        Some(imports) => {
-            let xmp = s.active().ok_or(EngineError::NoDocument)?.doc.metadata.xmp.clone();
-            templates::import_all(xmp.as_deref(), imports)?
-        }
+        Some(imports) => templates::import_all(xmp, imports)?,
     };
     if imported.is_some() && p.get("packet").is_some() {
         return Err(EngineError::Other("File Info takes imports or a packet, not both".into()));
     }
-    let packet = match imported {
-        Some(merged) => Some(templates::write_basic(Some(&merged), p)?),
+    let replacement = match imported {
+        Some(merged) => Some(merged),
         None => p
             .get("packet")
-            .map(|packet| {
-                let packet = packet.as_str().ok_or_else(|| EngineError::Other("File Info packet must be text".into()))?;
-                templates::write_basic(Some(packet), p)
-            })
+            .map(|packet| packet.as_str().map(str::to_owned).ok_or_else(|| EngineError::Other("File Info packet must be text".into())))
             .transpose()?,
     };
+    let replaced = replacement.is_some();
+    let source = replacement.as_deref().or(xmp);
     let keys = ["title", "author", "authorTitle", "description", "keywords", "copyright", "copyrightStatus", "copyrightUrl"];
-    let edits = packet.is_some() || p.as_object().is_some_and(|m| m.keys().any(|k| keys.contains(&k.as_str())));
-    if edits {
-        let xmp = s.active().ok_or(EngineError::NoDocument)?.doc.metadata.xmp.clone();
-        let new = match packet {
-            Some(packet) => packet,
-            None => templates::write_existing(xmp.as_deref(), p)?,
-        };
+    let media = media::edits(p, &media::read(source.unwrap_or_default()))?;
+    let current = read_file_info(source);
+    let basic: serde_json::Map<_, _> = keys
+        .into_iter()
+        .filter_map(|key| {
+            let value = p.get(key)?;
+            let unchanged = if key == "keywords" && source.is_some_and(|stored| !stored.trim().is_empty()) {
+                current.get(key).is_some_and(|stored| same_keywords(value, stored))
+            } else {
+                current.get(key) == Some(value)
+            };
+            (!unchanged).then(|| (key.to_owned(), value.clone()))
+        })
+        .collect();
+    // Validate the text actually emitted by the Basic writer before either edit.
+    // Otherwise an invalid Basic value can make the whole media packet unreadable.
+    for (key, _, kind) in INFO_FIELDS {
+        if let Some(value) = basic.get(key)
+            && field_values(kind, value).iter().any(|text| !valid_xml_text(text))
+        {
+            return Err(EngineError::BadParams { cmd: "file.fileInfo".into(), msg: format!("{key}: contains invalid XML characters") });
+        }
+    }
+    if basic.get("copyrightUrl").and_then(Value::as_str).is_some_and(|text| !valid_xml_text(text)) {
+        return Err(EngineError::BadParams { cmd: "file.fileInfo".into(), msg: "copyrightUrl: contains invalid XML characters".into() });
+    }
+    let media_packet = media::rewrite(source.unwrap_or_default(), &media)?.or(replacement);
+    let basic = Value::Object(basic);
+    match media_packet {
+        // A replacement packet is validated and written through the template writer even when no Basic field changes.
+        Some(packet) if replaced => Ok(Some(templates::write_basic(Some(&packet), &basic)?)),
+        packet if basic.as_object().is_some_and(serde_json::Map::is_empty) => Ok(packet),
+        packet => Ok(Some(templates::write_existing(packet.as_deref().or(xmp), &basic)?)),
+    }
+}
+
+pub(super) fn file_info(s: &mut Session, p: &Value) -> Result<Value> {
+    if let Some(operation) = p.get("template") {
+        return templates::operation(s, operation);
+    }
+    let xmp = s.active().ok_or(EngineError::NoDocument)?.doc.metadata.xmp.clone();
+    if let Some(new) = prepare_file_info(xmp.as_deref(), p)?
+        && new != xmp.as_deref().unwrap_or_default()
+    {
         s.edit("File Info", |doc, _| {
             doc.metadata.xmp = Some(new.into());
             Ok(())
@@ -818,6 +852,7 @@ pub(super) fn file_info(s: &mut Session, p: &Value) -> Result<Value> {
     let mut info = read_file_info(d.doc.metadata.xmp.as_deref());
     if let Value::Object(m) = &mut info {
         insert_read_only_pages(m, d.doc.metadata.exif.as_deref().map(Vec::as_slice), d.doc.metadata.xmp.as_deref());
+        m.extend(media::read(d.doc.metadata.xmp.as_deref().unwrap_or_default()));
     }
     Ok(info)
 }

@@ -422,7 +422,8 @@ pub(crate) fn apply(app: &mut PhotocraftApp, event: PathsEvent<PathRef>) {
                     crate::canvas_tool_menu::pen_dialogs::open(app, "select.toWorkPath", "");
                 }
                 PathsFooterButton::WorkPath => {
-                    run(app, "select.toWorkPath", json!({"tolerance": 2.0}));
+                    let tolerance = crate::canvas_tool_menu::pen_dialogs::work_path_tolerance(app.ctx());
+                    run(app, "select.toWorkPath", json!({"tolerance": tolerance}));
                 }
                 PathsFooterButton::VectorMask => {
                     run(app, "layer.vectorMask.fromPath", base);

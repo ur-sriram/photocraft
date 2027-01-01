@@ -328,8 +328,9 @@ impl HistorySource {
 
 /// Record the palette indices of an Indexed layer after a History Brush stroke from a repainted
 /// source (#22247). A pixel the stroke set to the source's colour takes the source's index; any
-/// other keeps its index while that was known, else takes the current table's nearest entry, as
-/// Color Table itself would. `coverage`: the stroke's coverage, its opacity and the least
+/// other keeps its index while that was known, else takes the current table's nearest entry: an
+/// opaque one for a pixel that isn't clear, as in Color Table. Nor does such a pixel take the
+/// transparent entry from the source. `coverage`: the stroke's coverage, its opacity and the least
 /// coverage times opacity that paints a pixel, which says a pixel was painted even when its colour
 /// did not change. Without `source_indices` (the source's own are not known) a painted pixel keeps
 /// its index where its colour did not change, else takes the nearest entry. With neither
@@ -370,7 +371,7 @@ fn record_painted_indices(
         let c = photocraft_raster::to_rgba(&fmt, q);
         [c[0], c[1], c[2]].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
     };
-    let mut cache = std::collections::HashMap::<[u8; 3], u8>::new();
+    let mut cache = std::collections::HashMap::<([u8; 3], bool), u8>::new();
     let mut after_pixels = Vec::new();
     let mut old_pixels = Vec::new();
     let mut source_pixels = Vec::new();
@@ -404,6 +405,7 @@ fn record_painted_indices(
                 let new = &after_pixels[i * n..(i + 1) * n];
                 let existing = known_indices.as_ref().map(|map| map[i]);
                 let color = rgb8(new);
+                let clear = photocraft_raster::to_rgba(&fmt, new)[3] <= 0.0;
                 let index = if changed.contains(x, y) {
                     let col = (x - changed.x0) as usize;
                     let j = (y - changed.y0) as usize * changed_width + col;
@@ -415,9 +417,8 @@ fn record_painted_indices(
                                 .get((y - bounds.y0) as usize * bounds.width() as usize + (x - bounds.x0) as usize)
                                 .is_some_and(|c| c * opacity * selected[col] >= *least)
                     });
-                    let source_index = if (covered || old != new) && color == rgb8(from) { painted_indices.get(j).copied() } else { None };
-                    if source_index.is_some() {
-                        source_index
+                    if (covered || old != new) && color == rgb8(from) && !painted_indices.is_empty() {
+                        Some(painted_indices[j]).filter(|&k| clear || table.transparent != Some(k))
                     } else if old == new {
                         existing
                     } else {
@@ -426,11 +427,12 @@ fn record_painted_indices(
                 } else {
                     existing
                 };
-                recorded.push(
-                    index.unwrap_or_else(|| {
-                        *cache.entry(color).or_insert_with(|| u8::try_from(table.nearest(color.map(|v| f32::from(v) / 255.0))).unwrap_or(0))
-                    }),
-                );
+                recorded.push(index.unwrap_or_else(|| {
+                    *cache.entry((color, clear)).or_insert_with(|| {
+                        let c = color.map(|v| f32::from(v) / 255.0);
+                        u8::try_from(if clear { table.nearest(c) } else { table.nearest_paint(c) }).unwrap_or(0)
+                    })
+                }));
             }
         }
         if indices.try_write_interleaved(rect, &recorded).is_err() {

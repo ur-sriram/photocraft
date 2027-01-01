@@ -459,3 +459,6 @@ fn record_again_keeps_the_solid_color_layer_properties() {
         assert_eq!(step.params.get(key), Some(value));
     }
 }
+
+#[path = "unchanged_scripted_values_tests.rs"]
+mod unchanged_scripted_values_tests;

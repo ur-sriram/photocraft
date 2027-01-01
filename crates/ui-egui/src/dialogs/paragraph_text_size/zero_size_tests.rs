@@ -125,7 +125,8 @@ fn one_by_one_still_makes_a_one_pixel_box() {
     let ctx = app.ctx().clone();
     crate::dialogs::confirm(&mut app, &ctx, d).unwrap();
     let ed = app.ui.text_edit.as_ref().expect("in edit mode");
-    assert_eq!(box_rect(&app, ed.layer), [400.0, 300.0, 1.0, 1.0], "a 1 x 1 px paragraph box");
+    // The Alt+drag sizes the rectangle from its centre (#29444): (400, 300) to (450, 350) drew 350..450 × 250..350.
+    assert_eq!(box_rect(&app, ed.layer), [350.0, 250.0, 1.0, 1.0], "a 1 x 1 px paragraph box");
     let t = text(&app, ed.layer);
     assert_eq!(t.text, PARAGRAPH_PLACEHOLDER, "the paragraph placeholder");
 }
@@ -143,20 +144,27 @@ fn type_create_itself_still_refuses_a_zero_sized_box() {
 
 #[test]
 fn a_negative_size_paired_with_zero_keeps_todays_refusal() {
-    for (w, h) in [(-5.0, 0.0), (0.0, -5.0)] {
-        let what = format!("{w} / {h}");
+    // The fields hold 0 to 300000 px (#29450), so a negative size never reaches OK: the field refuses
+    // it when set, keeps its value, and OK then makes no point text for the negative side.
+    for (field, other) in [("width", "height"), ("height", "width")] {
+        let what = format!("{field} -5 / {other} 0");
         let mut app = app();
         let before = layers(&app);
         let steps = history_len(&app);
         drag_alt(&mut app, [400.0, 300.0], [450.0, 350.0]);
         let (d, _) = only_dialog(&app);
-        set(&mut app, d, [("width", json!(w)), ("height", json!(h))]);
         let ctx = app.ctx().clone();
-        crate::dialogs::confirm(&mut app, &ctx, d).unwrap();
+        for (name, value) in [(other, json!(0.0)), (field, json!(-5.0))] {
+            for (name, value) in crate::control::dialogs::map_request(&app, d, name, value) {
+                let set = app.framework.dialogs.set_json_field(&ctx, d, &name, value);
+                assert_eq!(set.is_err(), name == field, "{what}: only the negative size is refused: {set:?}");
+            }
+        }
+        let (_, fields) = only_dialog(&app);
+        assert_ne!(fields[field].as_f64(), Some(-5.0), "{what}: the negative size is not kept");
         assert_eq!(layers(&app), before, "{what}: no layer is made");
         assert_eq!(history_len(&app), steps, "{what}: no History state");
         assert!(app.ui.text_edit.is_none(), "{what}: no edit session");
-        assert!(app.ui.status_error, "{what}: the refusal is reported: {}", app.ui.status);
     }
 }
 

@@ -248,7 +248,7 @@ pub(crate) fn properties(app: &mut PhotocraftApp, ui: &mut Ui, l: &Layer) {
     });
 
     if let Some((m, ch)) = geometry {
-        let r = app.run("layer.frame.set", json!({"layer":id.0,"transform":m,"coalesce":ch.coalesce}));
+        let r = app.run("layer.frame.set", json!({"layer":id.0,"transform":m,"coalesce":ch.coalesce,"historyName":photocraft_engine::frame_cmds::EDIT_FRAME}));
         let written = [m[0], m[1], m[2], m[3]];
         if r.is_ok()
             && written != [a, b, c, d]
@@ -261,7 +261,10 @@ pub(crate) fn properties(app: &mut PhotocraftApp, ui: &mut Ui, l: &Layer) {
         report(app, r);
     }
     if let Some(ch) = stroke_change {
-        let r = app.run("layer.frame.set", json!({"layer":id.0,"stroke":stroke::param(&stroke_value),"coalesce":ch.coalesce}));
+        let r = app.run(
+            "layer.frame.set",
+            json!({"layer":id.0,"stroke":stroke::param(&stroke_value),"coalesce":ch.coalesce,"historyName":photocraft_engine::frame_cmds::SET_FRAME_STROKE}),
+        );
         report(app, r);
     }
     // The well opens the app's Color Picker, as every other colour well does (#2144).

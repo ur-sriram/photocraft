@@ -88,8 +88,8 @@ fn dots_reaching_layer_pixels_off_the_canvas_match_a_solid_fill() {
 fn fallback_prefers_the_nearest_real_pixel_at_an_off_canvas_layer_edge() {
     let canvas = Rect::new(0, 0, 40, 30);
     let extent = Rect::new(-3, 0, 40, 30);
-    let white = Rect::new(-2, 6, 2, 7);
-    let dark = Rect::new(-3, 9, -2, 10);
+    let white = Rect::new(-2, 1, 2, 2);
+    let dark = Rect::new(-3, 4, -2, 5);
     let format = PixelFormat::new(ColorMode::Rgb, SampleType::U8, true);
     let mut solid = Surface::new(format);
     solid.fill_rect(extent, &[1.0; 4]);
@@ -100,7 +100,7 @@ fn fallback_prefers_the_nearest_real_pixel_at_an_off_canvas_layer_edge() {
     let mut selection = Surface::new(PixelFormat::new(ColorMode::Grayscale, SampleType::U8, false));
     selection.fill_rect(white, &[0.5]);
     let params = FilterParams::ColorHalftone { max_radius: 8.0, angles: [0.0; 4] };
-    // Every tap of the dot near (-5.66, 5.66) misses the shape. The real white pixel is
+    // Every tap of the dot near (-4.99, 1.32) misses the shape. The real white pixel is
     // closer than the dark edge pixel, but the repeated dark pixels would be closer still.
     let expected = apply_in(&solid, &params, extent, canvas, None, extent).read_region(white);
     for tile in [1, 16, 37, 256] {

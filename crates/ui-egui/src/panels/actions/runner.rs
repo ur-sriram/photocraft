@@ -251,6 +251,8 @@ fn open_step_editor(app: &mut PhotocraftApp, command: &str, values: &Value) -> R
     } else if command == crate::filter_dialog::DISPLACE {
         // The step runs on the layer and target it names, so an empty active layer does not refuse it.
         crate::filter_dialog::open_recorded_displace(app, values)
+    } else if command == crate::filter_dialog::rows::COLOR_TABLE {
+        crate::filter_dialog::open_recorded_color_table(app, values)
     } else if crate::filter_dialog::has_dialog(command) || crate::adjust_dialog::has_dialog(command) {
         crate::dialogs::open_command_dialog(app, command, &label_of(command))
     } else if command == "layer.frame.convert" {
@@ -291,6 +293,10 @@ pub(crate) fn open_recorded_editor(app: &mut PhotocraftApp, id: &str, params: &V
     {
         object.remove("shape");
     }
+    // A Flame step recorded before #30294 names its fifth type `multipleFlamesVariousLength`, which the row no longer lists.
+    if let Some(object) = values.as_object_mut() {
+        photocraft_engine::render_cmds::current_flame_values(id, object);
+    }
     let seeded = crate::menus::seed_frame_size(app, id, &mut values);
     let dialog = crate::bitmap_dialog::opening_recorded_step(app, |app| open_step_editor(app, id, &values))?;
     if let Some(seeded) = seeded {
@@ -320,6 +326,16 @@ pub(crate) fn open_recorded_editor(app: &mut PhotocraftApp, id: &str, params: &V
         crate::dialogs::convert_profile_smart_alert::keep_recorded(app, id, &values);
         if id == "file.automate.batch" {
             crate::menus::view_cmds::dialogs::batch_keep_refused(app, dialog, refused);
+        } else if id == crate::dialogs::shadows_highlights_dialog::COMMAND {
+            // A scripted value past a row's range is held aside, so that an untouched OK keeps it (#26563).
+            let held = crate::dialogs::shadows_highlights_dialog::hold_recorded(refused.iter().map(|(k, v)| (k.as_str(), v)));
+            if !held.is_empty()
+                && let Some(form) = app.framework.dialogs.get_mut_by_id::<HostedParamDialog>(dialog)
+            {
+                for (key, field) in held {
+                    form.set_field(key, field);
+                }
+            }
         } else if id == crate::filter_dialog::COLOR_HALFTONE {
             // Preserve recorded screen angles outside the dialog's ±360 range when confirming untouched (#27322).
             let angles = crate::filter_dialog::color_halftone_raw_angles(refused.iter().map(|(k, v)| (k.as_str(), v)));
@@ -332,6 +348,8 @@ pub(crate) fn open_recorded_editor(app: &mut PhotocraftApp, id: &str, params: &V
             }
         }
     }
+    // Reduce Noise on a Grayscale document holds its colour amount in a disabled row that refused the step's own.
+    crate::filter_dialog::seed_recorded_color_noise(app, dialog, id, &values);
     // A saved center belongs to the action even when the current method hides its row.
     if id == crate::filter_dialog::rows::RADIAL_BLUR
         && let Some(center) = values.as_object().and_then(crate::filter_dialog::radial_center_percent)

@@ -39,9 +39,13 @@ mod assign_profile_32bit_linear_tests;
 pub mod atn_cmds;
 #[cfg(test)]
 mod auto_color_enabled_tests;
+#[cfg(test)]
+mod auto_color_midtones_tests;
 pub mod automate_cmds;
 pub mod background_cmds;
 pub mod before_image_cmds;
+#[cfg(test)]
+mod bitmap_to_gray_ratio_tests;
 #[cfg(test)]
 mod black_white_refusals_tests;
 #[cfg(test)]
